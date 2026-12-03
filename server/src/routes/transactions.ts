@@ -16,7 +16,7 @@ function validateDate(date: unknown): asserts date is string {
   if (date > latestLocalToday()) throw new AppError(400, 'Date cannot be in the future');
 }
 
-const TYPES = ['buy', 'sell', 'deposit', 'withdrawal', 'dividend'] as const;
+const TYPES = ['buy', 'sell', 'deposit', 'withdrawal', 'dividend', 'split'] as const;
 
 // GET /api/portfolios/:id/transactions
 router.get('/portfolios/:id/transactions', (req, res) => {
@@ -34,16 +34,25 @@ router.post('/portfolios/:id/transactions', (req, res) => {
   const portfolio = portfolioService.getPortfolioById(portfolioId);
   if (!portfolio) throw new AppError(404, 'Portfolio not found');
 
-  const { type, ticker: rawTicker, shares, price, amount, date } = req.body;
+  const { type, ticker: rawTicker, shares, price, amount, split_to, split_from, date } = req.body;
 
   if (!TYPES.includes(type)) throw new AppError(400, 'Invalid transaction type');
   validateDate(date);
 
   const isTrade = type === 'buy' || type === 'sell';
+  const isSplit = type === 'split';
   if (isTrade) {
     if (!rawTicker || typeof rawTicker !== 'string') throw new AppError(400, 'Valid ticker is required');
     if (typeof shares !== 'number' || shares <= 0) throw new AppError(400, 'Shares must be a positive number');
     if (typeof price !== 'number' || price <= 0) throw new AppError(400, 'Price must be a positive number');
+  } else if (isSplit) {
+    if (!rawTicker || typeof rawTicker !== 'string') throw new AppError(400, 'Valid ticker is required');
+    for (const n of [split_to, split_from]) {
+      if (typeof n !== 'number' || !Number.isFinite(n) || n <= 0) {
+        throw new AppError(400, 'Split ratio must be two positive numbers');
+      }
+    }
+    if (split_to === split_from) throw new AppError(400, 'Split ratio cannot be 1-for-1');
   } else {
     if (typeof amount !== 'number' || amount <= 0) throw new AppError(400, 'Amount must be a positive number');
     if (type === 'dividend' && rawTicker != null && typeof rawTicker !== 'string') {
@@ -51,8 +60,8 @@ router.post('/portfolios/:id/transactions', (req, res) => {
     }
   }
 
-  // Ticker only applies to trades and (optionally) dividends; ignore it otherwise.
-  const usesTicker = isTrade || type === 'dividend';
+  // Ticker only applies to trades, splits and (optionally) dividends; ignore it otherwise.
+  const usesTicker = isTrade || isSplit || type === 'dividend';
   const ticker = usesTicker && rawTicker ? transactionService.normalizeTicker(rawTicker) : null;
   if (usesTicker && rawTicker && (!ticker || !TICKER_RE.test(ticker))) {
     throw new AppError(400, 'Ticker format is invalid');
@@ -64,7 +73,9 @@ router.post('/portfolios/:id/transactions', (req, res) => {
     ticker,
     shares: isTrade ? shares : null,
     price: isTrade ? price : null,
-    amount: isTrade ? null : amount,
+    amount: isTrade || isSplit ? null : amount,
+    split_to: isSplit ? split_to : null,
+    split_from: isSplit ? split_from : null,
   });
   res.status(201).json(transaction);
 });

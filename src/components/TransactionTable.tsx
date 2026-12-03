@@ -12,6 +12,7 @@ const TYPE_STYLES: Record<Transaction['type'], { bg: string; color: string }> = 
   deposit: { bg: 'var(--success-bg)', color: 'var(--success-text)' },
   withdrawal: { bg: 'var(--danger-bg)', color: 'var(--danger-text)' },
   dividend: { bg: 'var(--success-bg)', color: 'var(--success-text)' },
+  split: { bg: 'var(--border)', color: 'var(--text)' },
 };
 
 function cashEffect(tx: Transaction): number {
@@ -72,9 +73,19 @@ export function TransactionTable({ transactions, onDelete }: Props) {
                     {tx.type.toUpperCase()}
                   </span>
                 </td>
-                <td>{tx.shares != null ? formatShares(tx.shares) : '—'}</td>
+                <td>
+                  {tx.type === 'split'
+                    ? `${formatShares(tx.split_to ?? 0)}-for-${formatShares(tx.split_from ?? 0)}`
+                    : tx.shares != null
+                      ? formatShares(tx.shares)
+                      : '—'}
+                </td>
                 <td>{formatCurrency(tx.price)}</td>
-                <td className={effect >= 0 ? 'positive' : 'negative'}>{formatCurrency(effect)}</td>
+                {tx.type === 'split' ? (
+                  <td>—</td>
+                ) : (
+                  <td className={effect >= 0 ? 'positive' : 'negative'}>{formatCurrency(effect)}</td>
+                )}
                 <td>
                   <button
                     className="btn-danger btn-sm"

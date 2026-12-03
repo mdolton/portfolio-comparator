@@ -49,6 +49,34 @@ export function externalCashFlow(
   }
 }
 
+/** Share multiplier of a split transaction (8-for-1 → 8, 1-for-10 → 0.1).
+ *  Returns 1 for anything that isn't a well-formed split. */
+export function splitRatio(
+  tx: Pick<Transaction, 'type' | 'split_to' | 'split_from'>,
+): number {
+  if (tx.type !== 'split') return 1;
+  const to = tx.split_to ?? 0;
+  const from = tx.split_from ?? 0;
+  return to > 0 && from > 0 ? to / from : 1;
+}
+
+/** Same-day rank when replaying history: a split takes effect at the open of
+ *  its ex-date, so it precedes that day's trades (which are in post-split
+ *  shares); buys precede sells so a same-day round trip never dips negative. */
+function replayRank(type: Transaction['type']): number {
+  if (type === 'split') return 0;
+  if (type === 'sell') return 2;
+  return 1;
+}
+
+/** Chronological replay order for share-affecting history. Stable for ties. */
+export function compareReplayOrder(
+  a: Pick<Transaction, 'type' | 'date'>,
+  b: Pick<Transaction, 'type' | 'date'>,
+): number {
+  return a.date.localeCompare(b.date) || replayRank(a.type) - replayRank(b.type);
+}
+
 /** Cash balance from summing deltas, optionally only through `asOf` (inclusive). */
 export function computeCashBalance(
   txs: Array<Pick<Transaction, 'type' | 'shares' | 'price' | 'amount' | 'date'>>,
@@ -60,11 +88,17 @@ export function computeCashBalance(
   );
 }
 
-/** Derive current securities positions from buy/sell transactions only. */
+/** Derive current securities positions from buy/sell/split transactions.
+ *  A split multiplies the share count and leaves total cost basis unchanged. */
 export function computeHoldings(txs: Transaction[]): Holding[] {
   const map = new Map<string, { shares: number; totalCost: number }>();
 
-  for (const tx of txs) {
+  for (const tx of [...txs].sort(compareReplayOrder)) {
+    if (tx.type === 'split') {
+      const current = tx.ticker ? map.get(tx.ticker) : undefined;
+      if (current) current.shares *= splitRatio(tx);
+      continue;
+    }
     if (tx.type !== 'buy' && tx.type !== 'sell') continue;
     if (!tx.ticker || tx.shares == null || tx.price == null) continue;
 
@@ -115,12 +149,22 @@ export interface DailySnapshot {
 export class PortfolioAccumulator {
   private readonly sorted: Transaction[];
   private readonly holdings = new Map<string, number>();
+  /** Per ticker, the product of split ratios not yet applied. Historical
+   *  prices are split-adjusted to today's share basis, so pre-split share
+   *  counts are scaled by this factor before being priced. */
+  private readonly pendingSplitFactor = new Map<string, number>();
   private cash = 0;
   private cursor = 0;
   private lastDate = '';
 
   constructor(txs: Transaction[]) {
-    this.sorted = [...txs].sort((a, b) => a.date.localeCompare(b.date));
+    this.sorted = [...txs].sort(compareReplayOrder);
+    for (const tx of this.sorted) {
+      if (tx.type === 'split' && tx.ticker) {
+        const factor = this.pendingSplitFactor.get(tx.ticker) ?? 1;
+        this.pendingSplitFactor.set(tx.ticker, factor * splitRatio(tx));
+      }
+    }
   }
 
   /** Apply every transaction dated on/before `date` and value the portfolio
@@ -138,6 +182,11 @@ export class PortfolioAccumulator {
       if ((tx.type === 'buy' || tx.type === 'sell') && tx.ticker && tx.shares != null) {
         const current = this.holdings.get(tx.ticker) ?? 0;
         this.holdings.set(tx.ticker, tx.type === 'buy' ? current + tx.shares : current - tx.shares);
+      } else if (tx.type === 'split' && tx.ticker) {
+        const ratio = splitRatio(tx);
+        const current = this.holdings.get(tx.ticker);
+        if (current !== undefined) this.holdings.set(tx.ticker, current * ratio);
+        this.pendingSplitFactor.set(tx.ticker, (this.pendingSplitFactor.get(tx.ticker) ?? 1) / ratio);
       }
       this.cash += cashDelta(tx);
       if (tx.date === date) flow += externalCashFlow(tx);
@@ -147,7 +196,7 @@ export class PortfolioAccumulator {
     for (const [ticker, shares] of this.holdings) {
       if (shares < 1e-9) continue;
       const price = pricesAtDate.get(ticker);
-      if (price !== undefined) value += shares * price;
+      if (price !== undefined) value += shares * (this.pendingSplitFactor.get(ticker) ?? 1) * price;
     }
 
     return { value, flow, hasActivity: this.cursor > 0 };
@@ -191,25 +240,27 @@ export function timeWeightedReturnSeries(points: DailyValuePoint[]): GrowthPoint
   return result;
 }
 
-/** First sell that would drive a ticker's share balance negative, or null. */
+/** First sell that would drive a ticker's share balance negative, or null.
+ *  Splits rescale the running balance, so post-split sells are checked in
+ *  post-split shares. */
 export function negativeShareViolation(
-  trades: Array<Pick<Transaction, 'type' | 'ticker' | 'shares' | 'date'>>,
+  trades: Array<Pick<Transaction, 'type' | 'ticker' | 'shares' | 'date' | 'split_to' | 'split_from'>>,
 ): { ticker: string; date: string; balance: number } | null {
   const EPSILON = 1e-9;
   const balanceByTicker = new Map<string, number>();
 
   const sorted = trades
-    .filter((t) => t.type === 'buy' || t.type === 'sell')
-    .sort((a, b) => {
-      const dateCmp = a.date.localeCompare(b.date);
-      if (dateCmp !== 0) return dateCmp;
-      if (a.type === 'buy' && b.type === 'sell') return -1;
-      if (a.type === 'sell' && b.type === 'buy') return 1;
-      return 0;
-    });
+    .filter((t) => t.type === 'buy' || t.type === 'sell' || t.type === 'split')
+    .sort(compareReplayOrder);
 
   for (const tx of sorted) {
-    if (!tx.ticker || tx.shares == null) continue;
+    if (!tx.ticker) continue;
+    if (tx.type === 'split') {
+      const current = balanceByTicker.get(tx.ticker);
+      if (current !== undefined) balanceByTicker.set(tx.ticker, current * splitRatio(tx));
+      continue;
+    }
+    if (tx.shares == null) continue;
     const current = balanceByTicker.get(tx.ticker) ?? 0;
     const newBalance = tx.type === 'buy' ? current + tx.shares : current - tx.shares;
     if (newBalance < -EPSILON) {

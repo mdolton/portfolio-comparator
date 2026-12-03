@@ -1,6 +1,6 @@
 import { describe, it, expect } from 'vitest';
 import type { Transaction } from '../../../shared/types.js';
-import { cashDelta, computeCashBalance, computeHoldings, negativeShareViolation, PortfolioAccumulator, externalCashFlow, timeWeightedReturnSeries } from './portfolioMath';
+import { cashDelta, computeCashBalance, computeHoldings, negativeShareViolation, PortfolioAccumulator, externalCashFlow, timeWeightedReturnSeries, splitRatio } from './portfolioMath';
 
 let nextId = 1;
 function tx(partial: Partial<Transaction>): Transaction {
@@ -12,6 +12,8 @@ function tx(partial: Partial<Transaction>): Transaction {
     shares: null,
     price: null,
     amount: null,
+    split_to: null,
+    split_from: null,
     date: '2024-01-01',
     created_at: '',
     ...partial,
@@ -295,5 +297,57 @@ describe('timeWeightedReturnSeries', () => {
     expect(timeWeightedReturnSeries([{ date: 'd1', value: 100, flow: 100 }])).toEqual([
       { date: 'd1', growthPct: 0 },
     ]);
+  });
+});
+
+describe('stock splits', () => {
+  const buy = tx({ type: 'buy', ticker: 'SNDK', shares: 10, price: 400, date: '2024-01-02' });
+  const split = tx({ type: 'split', ticker: 'SNDK', split_to: 8, split_from: 1, date: '2024-03-01' });
+
+  it('computes the ratio, and 1 for non-splits or malformed ratios', () => {
+    expect(splitRatio(split)).toBe(8);
+    expect(splitRatio(tx({ type: 'split', split_to: 1, split_from: 10 }))).toBeCloseTo(0.1);
+    expect(splitRatio(tx({ type: 'split', split_to: 0, split_from: 1 }))).toBe(1);
+    expect(splitRatio(buy)).toBe(1);
+  });
+
+  it('multiplies shares and keeps cost basis in holdings', () => {
+    const [h] = computeHoldings([buy, split]);
+    expect(h.shares).toBe(80);
+    expect(h.totalCost).toBe(4000);
+    expect(h.avgCost).toBe(50);
+  });
+
+  it('applies a split before same-day trades regardless of input order', () => {
+    const sameDaySell = tx({ type: 'sell', ticker: 'SNDK', shares: 40, price: 55, date: '2024-03-01' });
+    const [h] = computeHoldings([sameDaySell, buy, split]);
+    expect(h.shares).toBe(40);
+    expect(h.totalCost).toBe(2000);
+    expect(negativeShareViolation([sameDaySell, buy, split])).toBeNull();
+  });
+
+  it('ignores a split for a ticker with no position', () => {
+    expect(computeHoldings([split])).toEqual([]);
+  });
+
+  it('allows selling post-split shares and flags overselling after a reverse split', () => {
+    const postSplitSell = tx({ type: 'sell', ticker: 'SNDK', shares: 80, price: 50, date: '2024-04-01' });
+    expect(negativeShareViolation([buy, split, postSplitSell])).toBeNull();
+    // Without the split, selling 80 of 10 shares is a violation.
+    expect(negativeShareViolation([buy, postSplitSell])).not.toBeNull();
+
+    const reverse = tx({ type: 'split', ticker: 'SNDK', split_to: 1, split_from: 10, date: '2024-03-01' });
+    const sell5 = tx({ type: 'sell', ticker: 'SNDK', shares: 5, price: 4000, date: '2024-04-01' });
+    expect(negativeShareViolation([buy, reverse, sell5])).toMatchObject({ ticker: 'SNDK', date: '2024-04-01' });
+  });
+
+  it('values pre-split shares against split-adjusted historical prices', () => {
+    const acc = new PortfolioAccumulator([buy, split]);
+    // Yahoo history is split-adjusted: the pre-split $400 close shows as $50.
+    const before = acc.advanceTo('2024-02-01', new Map([['SNDK', 50]]));
+    expect(before.value).toBeCloseTo(-4000 + 80 * 50);
+    const after = acc.advanceTo('2024-03-01', new Map([['SNDK', 55]]));
+    expect(after.value).toBeCloseTo(-4000 + 80 * 55);
+    expect(after.flow).toBe(0);
   });
 });
