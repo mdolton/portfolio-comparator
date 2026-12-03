@@ -70,6 +70,7 @@ export async function generateAnalysis(portfolioId: number): Promise<PortfolioAn
       shares: t.shares,
       price: t.price,
       amount: t.amount,
+      ...(t.type === 'split' ? { splitRatio: `${t.split_to}-for-${t.split_from}` } : {}),
       date: t.date,
     })),
   };

@@ -15,6 +15,8 @@ export interface NewTransactionInput {
   shares?: number | null;
   price?: number | null;
   amount?: number | null;
+  split_to?: number | null;
+  split_from?: number | null;
   date: string;
 }
 
@@ -26,13 +28,22 @@ export function normalizeTicker(ticker: string): string {
 
 export function addTransaction(portfolioId: number, input: NewTransactionInput): Transaction {
   const ticker = input.ticker ? normalizeTicker(input.ticker) : null;
-  const isTrade = input.type === 'buy' || input.type === 'sell';
+  const isSplit = input.type === 'split';
+  const affectsShares = input.type === 'buy' || input.type === 'sell' || isSplit;
 
-  if (isTrade) {
+  if (affectsShares) {
+    // A reverse split shrinks the balance, which can strand later sells.
     const existing = getTransactionsByPortfolio(portfolioId);
     const proposed = [
       ...existing,
-      { type: input.type, ticker, shares: input.shares ?? null, date: input.date },
+      {
+        type: input.type,
+        ticker,
+        shares: input.shares ?? null,
+        split_to: input.split_to ?? null,
+        split_from: input.split_from ?? null,
+        date: input.date,
+      },
     ];
     const violation = negativeShareViolation(proposed);
     if (violation) {
@@ -43,21 +54,34 @@ export function addTransaction(portfolioId: number, input: NewTransactionInput):
     }
   }
 
-  const result = db
-    .prepare(
-      'INSERT INTO transactions (portfolio_id, type, ticker, shares, price, amount, date) VALUES (?, ?, ?, ?, ?, ?, ?)',
-    )
-    .run(
-      portfolioId,
-      input.type,
-      ticker,
-      input.shares ?? null,
-      input.price ?? null,
-      input.amount ?? null,
-      input.date,
-    );
+  const insert = db.transaction(() => {
+    const result = db
+      .prepare(
+        'INSERT INTO transactions (portfolio_id, type, ticker, shares, price, amount, split_to, split_from, date) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)',
+      )
+      .run(
+        portfolioId,
+        input.type,
+        ticker,
+        input.shares ?? null,
+        input.price ?? null,
+        input.amount ?? null,
+        input.split_to ?? null,
+        input.split_from ?? null,
+        input.date,
+      );
 
-  return db.prepare('SELECT * FROM transactions WHERE id = ?').get(result.lastInsertRowid) as Transaction;
+    // Yahoo's historical closes are split-adjusted, but rows cached before the
+    // split are not. Drop them so the next performance query refetches the
+    // whole series on one consistent share basis.
+    if (isSplit && ticker) {
+      db.prepare('DELETE FROM price_cache WHERE ticker = ?').run(ticker);
+    }
+    return result.lastInsertRowid;
+  });
+
+  const id = insert();
+  return db.prepare('SELECT * FROM transactions WHERE id = ?').get(id) as Transaction;
 }
 
 export function deleteTransaction(transactionId: number): boolean {

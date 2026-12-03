@@ -21,11 +21,13 @@ db.exec(`
   CREATE TABLE IF NOT EXISTS transactions (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     portfolio_id INTEGER NOT NULL,
-    type TEXT NOT NULL CHECK (type IN ('buy', 'sell', 'deposit', 'withdrawal', 'dividend')),
+    type TEXT NOT NULL CHECK (type IN ('buy', 'sell', 'deposit', 'withdrawal', 'dividend', 'split')),
     ticker TEXT,
     shares REAL,
     price REAL,
     amount REAL,
+    split_to REAL,
+    split_from REAL,
     date TEXT NOT NULL,
     created_at TEXT NOT NULL DEFAULT (datetime('now')),
     FOREIGN KEY (portfolio_id) REFERENCES portfolios(id) ON DELETE CASCADE
@@ -80,6 +82,39 @@ if (!hasAmount) {
     db.exec(`
       INSERT INTO transactions (id, portfolio_id, type, ticker, shares, price, amount, date, created_at)
       SELECT id, portfolio_id, type, ticker, shares, price, NULL, date, created_at FROM transactions_old;
+    `);
+    db.exec(`DROP TABLE transactions_old;`);
+  });
+  rebuild();
+  db.pragma('foreign_keys = ON');
+}
+
+// Migration: rebuild transactions table to allow the 'split' type + ratio columns.
+// SQLite can't alter a CHECK constraint in place, so the table is recreated.
+const txColumnsNow = db.prepare(`PRAGMA table_info(transactions)`).all() as Array<{ name: string }>;
+if (!txColumnsNow.some((c) => c.name === 'split_to')) {
+  db.pragma('foreign_keys = OFF');
+  const rebuild = db.transaction(() => {
+    db.exec(`ALTER TABLE transactions RENAME TO transactions_old;`);
+    db.exec(`
+      CREATE TABLE transactions (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        portfolio_id INTEGER NOT NULL,
+        type TEXT NOT NULL CHECK (type IN ('buy', 'sell', 'deposit', 'withdrawal', 'dividend', 'split')),
+        ticker TEXT,
+        shares REAL,
+        price REAL,
+        amount REAL,
+        split_to REAL,
+        split_from REAL,
+        date TEXT NOT NULL,
+        created_at TEXT NOT NULL DEFAULT (datetime('now')),
+        FOREIGN KEY (portfolio_id) REFERENCES portfolios(id) ON DELETE CASCADE
+      );
+    `);
+    db.exec(`
+      INSERT INTO transactions (id, portfolio_id, type, ticker, shares, price, amount, date, created_at)
+      SELECT id, portfolio_id, type, ticker, shares, price, amount, date, created_at FROM transactions_old;
     `);
     db.exec(`DROP TABLE transactions_old;`);
   });

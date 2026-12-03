@@ -5,7 +5,7 @@ export interface Portfolio {
   created_at: string;
 }
 
-export type TransactionType = 'buy' | 'sell' | 'deposit' | 'withdrawal' | 'dividend';
+export type TransactionType = 'buy' | 'sell' | 'deposit' | 'withdrawal' | 'dividend' | 'split';
 
 export interface Transaction {
   id: number;
@@ -15,6 +15,9 @@ export interface Transaction {
   shares: number | null;
   price: number | null;
   amount: number | null;
+  /** Stock split ratio, `split_to`-for-`split_from` (8-for-1 → 8 and 1). Only set for splits. */
+  split_to: number | null;
+  split_from: number | null;
   date: string;
   created_at: string;
 }
@@ -79,6 +82,8 @@ export interface CreateTransactionRequest {
   shares?: number | null;
   price?: number | null;
   amount?: number | null;
+  split_to?: number | null;
+  split_from?: number | null;
   date: string;
 }
 
